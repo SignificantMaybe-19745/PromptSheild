@@ -2,11 +2,6 @@
 
 A research prototype for classifying text prompts as benign or potentially malicious prompt-injection attempts. The project covers the full pipeline: dataset preparation, model training, threshold calibration, red-team evaluation, and deployment as a web application.
 
-**Author:** Chinmay Deshpande
-**Programme:** B.Tech. Electronics and Telecommunication Engineering, Sardar Patel Institute of Technology, Mumbai
-**Academic Year:** 2026–2027
-**Submission:** End Semester Examination (ESE) Project
-
 ---
 
 ## Index
