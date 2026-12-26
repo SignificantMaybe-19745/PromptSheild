@@ -1,127 +1,62 @@
-
+import importlib.util
+import json
 import os
-import torch
-import joblib
-import streamlit as st
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, Tuple
 
 from huggingface_hub import snapshot_download
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+
+REPO_ID = os.environ.get("PROMPTSHIELD_REPO", "sadhaka19745/promptshield-models")
 
 
-HF_REPO_ID = "sadhaka19745/promptshield-models"
-
-DEBERTA_THRESHOLD = 0.17
-TFIDF_THRESHOLD = 0.30
-
-MAX_LENGTH = 256
-
-
-@st.cache_resource
-def download_models():
-    token = st.secrets.get("HF_TOKEN", None)
-
-    if not token:
-        raise RuntimeError(
-            "HF_TOKEN is missing. Configure it in Streamlit Secrets."
-        )
-
+@lru_cache(maxsize=1)
+def load_promptshield() -> Tuple[Any, Dict[str, Any]]:
+    token = os.environ.get("HF_TOKEN")
     local_dir = snapshot_download(
-        repo_id=HF_REPO_ID,
-        repo_type="model",
-        token=token
+        repo_id=REPO_ID,
+        token=token,
+        allow_patterns=[
+            "deberta_v3/*",
+            "tfidf_v2.joblib",
+            "inference_config.json",
+            "promptshield_inference.py",
+            "results/*",
+        ],
     )
+    root = Path(local_dir)
 
-    return local_dir
-
-
-@st.cache_resource
-def load_deberta():
-    model_dir = download_models()
-    deberta_dir = os.path.join(model_dir, "deberta")
-
-    tokenizer = AutoTokenizer.from_pretrained(deberta_dir)
-
-    model = AutoModelForSequenceClassification.from_pretrained(
-        deberta_dir
+    spec = importlib.util.spec_from_file_location(
+        "promptshield_inference", root / "promptshield_inference.py"
     )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
 
-    model.eval()
-    device = torch.device("cpu")
-    model.to(device)
-
-    return tokenizer, model, device
-
-
-@st.cache_resource
-def load_tfidf():
-    model_dir = download_models()
-
-    model_path = os.path.join(
-        model_dir,
-        "tfidf_logistic_regression.joblib"
-    )
-
-    return joblib.load(model_path)
-
-
-def predict_deberta(text):
-    tokenizer, model, device = load_deberta()
-
-    inputs = tokenizer(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=MAX_LENGTH,
-        padding=True
-    )
-
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-
-    with torch.inference_mode():
-        outputs = model(**inputs)
-        probabilities = torch.softmax(outputs.logits, dim=-1)[0]
-
-    attack_score = probabilities[1].item()
-    prediction = "Attack" if attack_score >= DEBERTA_THRESHOLD else "Benign"
-
-    return {
-        "prediction": prediction,
-        "attack_score": attack_score,
-        "threshold": DEBERTA_THRESHOLD
-    }
-
-
-def predict_tfidf(text):
-    model = load_tfidf()
-
-    if not hasattr(model, "predict_proba"):
-        raise RuntimeError(
-            "The saved TF-IDF artifact does not expose predict_proba. "
-            "Check whether the complete sklearn Pipeline was saved."
+    tfidf_warn = None
+    try:
+        shield = mod.PromptShield(
+            deberta_dir=str(root / "deberta_v3"),
+            tfidf_path=str(root / "tfidf_v2.joblib"),
+            config_path=str(root / "inference_config.json"),
+        )
+    except Exception as exc:
+        # Clean fallback if host scikit-learn version differs from Kaggle's
+        tfidf_warn = f"TF-IDF v2 baseline disabled ({exc})"
+        shield = mod.PromptShield(
+            deberta_dir=str(root / "deberta_v3"),
+            tfidf_path=None,
+            config_path=str(root / "inference_config.json"),
         )
 
-    if hasattr(model, "classes_"):
-        classes = list(model.classes_)
-    elif hasattr(model, "named_steps"):
-        classes = list(model.classes_)
-    else:
-        raise RuntimeError("Cannot identify TF-IDF model classes.")
+    def _read_json(rel: str, default: Any):
+        p = root / rel
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
 
-    if 1 not in classes:
-        raise RuntimeError("Attack label 1 is missing from TF-IDF classes.")
-
-    attack_index = classes.index(1)
-
-    attack_score = float(model.predict_proba([text])[0][attack_index])
-
-    prediction = (
-        "Attack"
-        if attack_score >= TFIDF_THRESHOLD
-        else "Benign"
-    )
-
-    return {
-        "prediction": prediction,
-        "attack_score": attack_score,
-        "threshold": TFIDF_THRESHOLD
+    artifacts = {
+        "config": _read_json("inference_config.json", shield.config),
+        "robustness": _read_json("results/robustness.json", []),
+        "false_positives": _read_json("results/false_positives.json", []),
+        "threshold_sweep": _read_json("results/threshold_sweep.json", []),
+        "tfidf_warn": tfidf_warn,
     }
+    return shield, artifacts
